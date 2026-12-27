@@ -33,11 +33,13 @@ from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
     DPBudget,
+    DPRoutingUnavailable,
     LoadBalanceMethod,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
+    SessionParams,
     TokenizedGenerateReqInput,
     WorkerPortHandshake,
 )
@@ -606,6 +608,90 @@ class TestRoundRobinScheduler(CustomTestCase):
         # Subsequent round-robin req still lands on worker 0
         ctl.round_robin_scheduler(_req())
         ctl.workers[0].send_pyobj.assert_called_once()
+
+
+class TestNativeSessionRouting(CustomTestCase):
+    """A session's turns live only on the rank that ran them."""
+
+    def _turn(self, session_id, rid="USER", **overrides):
+        return TokenizedGenerateReqInput(
+            rid=rid,
+            input_text="",
+            input_ids=[1],
+            input_embeds=None,
+            mm_inputs=None,
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            session_params=SessionParams(id=session_id),
+            **overrides,
+        )
+
+    def _served(self, ctl):
+        """{rank: rids it received}, ranks without a request omitted."""
+        served = {
+            rank: [c.args[0].rid for c in worker.send_pyobj.call_args_list]
+            for rank, worker in enumerate(ctl.workers)
+        }
+        return {rank: rids for rank, rids in served.items() if rids}
+
+    def test_turns_of_a_session_share_a_rank(self):
+        for method in (
+            "round_robin_scheduler",
+            "total_requests_scheduler",
+            "total_tokens_scheduler",
+            "follow_bootstrap_room_scheduler",
+        ):
+            with self.subTest(method=method):
+                ctl = _make_controller(num_dp_ranks=2)
+                if method == "follow_bootstrap_room_scheduler":
+                    ctl.load_balance_method = LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM
+                dispatch = getattr(ctl, method)
+                for i in range(16):
+                    for turn in range(3):
+                        dispatch(self._turn(f"s{i}", rid=f"s{i}-{turn}"))
+                served = self._served(ctl)
+                sessions = [
+                    {rid.split("-")[0] for rid in rids} for rids in served.values()
+                ]
+                self.assertEqual(len(sessions), 2, "sessions must use both ranks")
+                self.assertEqual(sessions[0] & sessions[1], set())
+
+    def test_explicit_rank_and_bootstrap_room_take_precedence(self):
+        ctl = _make_controller(num_dp_ranks=4)
+        for rank in range(4):
+            ctl.round_robin_scheduler(self._turn("s", str(rank), routed_dp_rank=rank))
+        self.assertEqual(self._served(ctl), {r: [str(r)] for r in range(4)})
+
+        ctl = _make_controller(num_dp_ranks=4)
+        ctl.load_balance_method = LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM
+        for room in range(4):
+            ctl.follow_bootstrap_room_scheduler(
+                self._turn("s", str(room), bootstrap_room=room)
+            )
+        self.assertEqual(self._served(ctl), {r: [str(r)] for r in range(4)})
+
+    def test_turn_fails_when_the_rank_with_its_history_left(self):
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.round_robin_scheduler(self._turn("s"))
+        ((owner, _),) = self._served(ctl).items()
+        ctl._draining_slots = {owner}
+        with self.assertRaises(DPRoutingUnavailable):
+            ctl.round_robin_scheduler(self._turn("s"))
+        self.assertEqual(list(self._served(ctl)), [owner])
+
+    def test_malformed_session_id_still_reaches_a_scheduler(self):
+        # The scheduler rejects unknown sessions; an exception here would end
+        # the controller process.
+        for session_id in (123, ["a"], "\ud800"):
+            with self.subTest(session_id=ascii(session_id)):
+                ctl = _make_controller(num_dp_ranks=2)
+                ctl.round_robin_scheduler(self._turn(session_id))
+                self.assertEqual(len(self._served(ctl)), 1)
 
 
 class TestHealthCheckScheduler(CustomTestCase):

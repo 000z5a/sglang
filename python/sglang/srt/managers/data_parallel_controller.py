@@ -20,6 +20,7 @@ import signal
 import threading
 import time
 import traceback
+import zlib
 from collections.abc import Callable
 from enum import Enum, auto
 from multiprocessing.connection import Connection, wait
@@ -931,9 +932,33 @@ class DataParallelController:
         logger.debug(f"Choose worker {slot} for health check")
         sock_send(self.workers[slot], req)
 
+    def _session_dp_rank(self, req: Req) -> int | None:
+        """The rank that serves every turn of the request's native session, if any.
+
+        Open and close reach all ranks, but a turn's history stays on the rank
+        that ran it. The mapping ignores the active set: after a rank leaves, its
+        sessions fail instead of continuing on a rank without their history.
+        """
+        if (
+            not isinstance(req, TokenizedGenerateReqInput)
+            or req.session_params is None
+            or req.session_params.id is None
+        ):
+            return None
+        if (
+            self.load_balance_method == LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM
+            and req.bootstrap_room is not None
+        ):
+            # The decode server derives the prefill rank from the room.
+            return None
+        # The id is unchecked client JSON; ascii() accepts any type and surrogates.
+        return zlib.crc32(ascii(req.session_params.id).encode()) % self.launch_dp_size
+
     def maybe_external_dp_rank_routing(self, req: Req):
-        if req.routed_dp_rank is not None:
-            rank = req.routed_dp_rank
+        rank = req.routed_dp_rank
+        if rank is None:
+            rank = self._session_dp_rank(req)
+        if rank is not None:
             if (
                 rank < 0
                 or rank >= len(self.workers)
