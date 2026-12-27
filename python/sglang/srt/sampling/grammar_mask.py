@@ -31,7 +31,6 @@ from sglang.srt.constrained.base_grammar_backend import (
 
 if TYPE_CHECKING:
     from sglang.srt.sampling.host_verify_tree import HostVerifyTree
-    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 logger = logging.getLogger(__name__)
 
@@ -82,14 +81,21 @@ def build_grammar_mask(
     return GrammarMask(first_grammar, vocab_mask)
 
 
-def apply_grammar_mask(logits: torch.Tensor, sampling_info: SamplingBatchInfo) -> None:
-    """Build the step's grammar mask and apply it to the logits, in place."""
-    grammar_mask = build_grammar_mask(
-        sampling_info.grammars,
-        vocab_size=sampling_info.vocab_size,
-        device=sampling_info.device,
-    )
-    if grammar_mask is not None:
+def apply_grammar_mask(
+    logits: torch.Tensor, grammar_mask: GrammarMask, *, stop_tokens_masked: bool
+) -> None:
+    """Apply the grammar mask to the logits, in place.
+
+    ``stop_tokens_masked``: the min_new_tokens penalty already ran on these
+    logits. If the grammar allows only stop tokens, as a complete one does, a
+    request still below its minimum has no token left; the grammar wins and the
+    request may stop.
+    """
+    grammar_mask.apply(logits)
+    if stop_tokens_masked:
+        # No host sync: rows that kept a token are masked again, a no-op.
+        empty = logits.amax(dim=-1, keepdim=True) == float("-inf")
+        logits.masked_fill_(empty, 0.0)
         grammar_mask.apply(logits)
 
 

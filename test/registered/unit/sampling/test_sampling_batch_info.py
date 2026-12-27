@@ -12,7 +12,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from xgrammar import TokenizerInfo
 
+from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.custom_logit_processor import (
@@ -20,8 +22,10 @@ from sglang.srt.sampling.custom_logit_processor import (
     DisallowedTokensLogitsProcessor,
 )
 from sglang.srt.sampling.grammar_mask import build_grammar_mask
-from sglang.srt.sampling.penalties import PenaltyRows
+from sglang.srt.sampling.host_verify_tree import HostVerifyTree
+from sglang.srt.sampling.penalties import PenaltyRows, PenaltyStatePool
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.sampling.sampling_params_pool import SamplingRows
 from sglang.srt.sampling.sampling_pipeline import (
     SamplingPipeline,
@@ -29,7 +33,10 @@ from sglang.srt.sampling.sampling_pipeline import (
     _adjust_before_watermark,
 )
 from sglang.srt.sampling.verify_rows import VerifyRows
-from sglang.test.sampling_test_utils import dense_logit_bias_rows
+from sglang.test.sampling_test_utils import (
+    build_penalty_rows,
+    dense_logit_bias_rows,
+)
 from sglang.test.test_utils import CustomTestCase
 
 VOCAB_SIZE = 32
@@ -39,7 +46,9 @@ DEVICE = "cpu"
 # Helper: construct a minimal SamplingBatchInfo
 def _tables_step(additive, scaling=None):
     """A step whose penalty tables are given."""
-    step = SimpleNamespace(logit_penalties=lambda: (additive, scaling))
+    step = SimpleNamespace(
+        logit_penalties=lambda: (additive, scaling), uses_min_new_tokens=False
+    )
     step.apply = partial(PenaltyRows.apply, step)
     return step
 
@@ -80,6 +89,7 @@ class TestSamplingPipelineOrder(CustomTestCase):
             )
         ]
         info.penalties = SimpleNamespace(
+            uses_min_new_tokens=False,
             apply=lambda logits: events.append("penalty"),
             commit=lambda token_ids: events.append("penalty commit"),
         )
@@ -384,6 +394,103 @@ class TestBuildGrammarMask(CustomTestCase):
 
 
 # copy_for_forward
+class TestMinNewTokensWithGrammar(CustomTestCase):
+    """The min_new_tokens penalty masks EOS, the only token a complete grammar allows."""
+
+    A, B, EOS = 0, 1, 2
+
+    def setUp(self):
+        vocab = ["a", "b", "</s>"] + [f"<{i}>" for i in range(3, VOCAB_SIZE)]
+        tokenizer = SimpleNamespace(
+            init_xgrammar=lambda: (
+                TokenizerInfo(vocab, stop_token_ids=[self.EOS]),
+                None,
+            )
+        )
+        self.backend = XGrammarGrammarBackend(tokenizer, vocab_size=VOCAB_SIZE)
+
+    def _matched(self, regex, tokens):
+        grammar = self.backend.dispatch_regex(regex)
+        for token in tokens:
+            grammar.accept_token(token)
+        return grammar
+
+    def _info(self, grammars):
+        """Every request is below its min_new_tokens."""
+        reqs = [
+            SimpleNamespace(
+                penalty_index=None,
+                output_ids=[self.A, self.B],
+                sampling_params=SamplingParams(min_new_tokens=8),
+                eos_token_ids={self.EOS},
+                tokenizer=None,
+            )
+            for _ in grammars
+        ]
+        pool = PenaltyStatePool(VOCAB_SIZE, DEVICE)
+        pool.alloc(reqs)
+        pool.reset_history(reqs)
+        return _make_info(
+            penalties=build_penalty_rows(reqs, pool),
+            grammars=grammars,
+            facts=SamplingFacts(penalties=True, grammar=True),
+        )
+
+    def _allowed(self, logits):
+        return [row.isfinite().nonzero().flatten().tolist() for row in logits]
+
+    def test_sample_stops_only_where_the_grammar_is_complete(self):
+        info = self._info(
+            [
+                self._matched("ab", [self.A, self.B]),
+                self._matched("ab*", [self.A, self.B]),
+                None,
+            ]
+        )
+        logits = torch.zeros(3, VOCAB_SIZE)
+        _adjust_before_watermark(logits, info)
+        self.assertEqual(
+            self._allowed(logits),
+            [
+                [self.EOS],
+                [self.B],
+                [token for token in range(VOCAB_SIZE) if token != self.EOS],
+            ],
+        )
+
+    def test_verify_stops_only_where_the_grammar_is_complete(self):
+        # The draft block completes the grammar at its last position.
+        info = self._info([self._matched("abb", [self.A])])
+        draft = torch.tensor([[self.A, self.B, self.B]])
+        next_child = torch.tensor([[1, 2, -1]])
+        next_sibling = torch.full((1, 3), -1)
+        rows = VerifyRows.tree(
+            SimpleNamespace(
+                draft_token_num=3,
+                draft_token=draft.reshape(-1),
+                positions=None,
+                retrieve_next_token=next_child,
+                retrieve_next_sibling=next_sibling,
+                custom_mask=None,
+            ),
+            full_mask=False,
+        )
+        batch = SimpleNamespace(
+            device=DEVICE,
+            sampling_info=info,
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+        )
+        output = LogitsProcessorOutput(next_token_logits=torch.zeros(3, VOCAB_SIZE))
+        VerifyStep(batch=batch, rows=rows, watermark=None).adjust(
+            output,
+            host_tree=HostVerifyTree.from_host(next_child, next_sibling, draft),
+            barrier=None,
+        )
+        self.assertEqual(
+            self._allowed(output.next_token_logits), [[self.B], [self.B], [self.EOS]]
+        )
+
+
 class TestCopyForForward(CustomTestCase):
     def test_copy_matches_dataclasses_replace(self):
         """The one-dict-update copy holds exactly what dataclasses.replace holds,
